@@ -9,7 +9,11 @@ const keysSection = document.getElementById('keysSection');
 const languageEl  = document.getElementById('languageSelect');
 const langFlagEl  = document.getElementById('langFlag');
 const modelEl     = document.getElementById('modelSelect');
+const modelField  = document.getElementById('modelField');
 const useBridgeEl = document.getElementById('useBridge');
+const bridgeProviderEl = document.getElementById('bridgeProvider');
+const bridgeProviderField = document.getElementById('bridgeProviderField');
+const codexModelHint = document.getElementById('codexModelHint');
 const apiKeyField = document.getElementById('apiKeyField');
 const cacheListEl  = document.getElementById('cacheList');
 const cacheTotalEl = document.getElementById('cacheTotal');
@@ -25,8 +29,9 @@ const P_I18N = {
     statusLive: 'Live • Fact-checking active',
     btnStart: 'Start Fact-Checking',
     btnStop: 'Stop Fact-Checking',
-    hintBridge: 'Using local subscription bridge.',
-    bridgeWarnText: '⚠ Bridge not running — start it (see README).',
+    hintBridge: 'Using Claude Code through the local bridge.',
+    hintCodex: 'Using ChatGPT via Codex CLI — GPT-5.6 Luna, reasoning disabled.',
+    bridgeWarnText: '⚠ Local bridge or selected provider unavailable — see README.',
     hintEnterKey: 'Enter your Anthropic API key to start.',
     hintKeySaved: 'Key saved.',
     hintNeedKey: 'Please enter your Anthropic API key.',
@@ -41,8 +46,12 @@ const P_I18N = {
     optHaiku: 'Haiku — fastest, cheapest',
     optSonnet: 'Sonnet — balanced',
     optOpus: 'Opus — most capable',
-    useBridge: 'Use local subscription (warm bridge)',
-    bridgeHint: 'Runs Claude via your subscription — start <code>warm-bridge.js</code> first.',
+    useBridge: 'Use a local subscription bridge',
+    labelBridgeProvider: 'Subscription provider',
+    optBridgeClaude: 'Claude Code',
+    optBridgeCodex: 'ChatGPT — Codex CLI',
+    codexModelHint: 'GPT-5.6 Luna · reasoning disabled',
+    bridgeHint: 'Start <code>warm-bridge.js</code> first. Codex uses your ChatGPT subscription.',
     labelWhisper: 'Transcription (local, WebGPU)',
     optTiny: 'Tiny — fastest, least accurate',
     optBase: 'Base — balanced (recommended)',
@@ -57,8 +66,9 @@ const P_I18N = {
     statusLive: 'Live • Fact-checking attivo',
     btnStart: 'Avvia il Fact-Checking',
     btnStop: 'Ferma il Fact-Checking',
-    hintBridge: 'Bridge locale (abbonamento) in uso.',
-    bridgeWarnText: '⚠ Bridge non avviato — avvialo (vedi README).',
+    hintBridge: 'Claude Code tramite bridge locale in uso.',
+    hintCodex: 'ChatGPT tramite Codex CLI — GPT-5.6 Luna, ragionamento disattivato.',
+    bridgeWarnText: '⚠ Bridge locale o provider selezionato non disponibile — vedi README.',
     hintEnterKey: 'Inserisci la tua API key Anthropic per iniziare.',
     hintKeySaved: 'Chiave salvata.',
     hintNeedKey: 'Inserisci la tua API key Anthropic.',
@@ -73,8 +83,12 @@ const P_I18N = {
     optHaiku: 'Haiku — il più veloce ed economico',
     optSonnet: 'Sonnet — bilanciato',
     optOpus: 'Opus — il più capace',
-    useBridge: 'Usa abbonamento locale (warm bridge)',
-    bridgeHint: 'Esegue Claude con il tuo abbonamento — avvia prima <code>warm-bridge.js</code>.',
+    useBridge: 'Usa un bridge per abbonamento locale',
+    labelBridgeProvider: 'Provider dell’abbonamento',
+    optBridgeClaude: 'Claude Code',
+    optBridgeCodex: 'ChatGPT — Codex CLI',
+    codexModelHint: 'GPT-5.6 Luna · ragionamento disattivato',
+    bridgeHint: 'Avvia prima <code>warm-bridge.js</code>. Codex usa il tuo abbonamento ChatGPT.',
     labelWhisper: 'Trascrizione (locale, WebGPU)',
     optTiny: 'Tiny — il più veloce, meno accurato',
     optBase: 'Base — bilanciato (consigliato)',
@@ -108,12 +122,13 @@ let isActive = false;
 
 // ── Load saved key and language ───────────────────────────────────────────────
 
-chrome.storage.local.get(['anthropicKey', 'whisperModel', 'transcriptLanguage', 'selectedModel', 'useBridge'], (data) => {
+chrome.storage.local.get(['anthropicKey', 'whisperModel', 'transcriptLanguage', 'selectedModel', 'useBridge', 'bridgeProvider'], (data) => {
   if (data.anthropicKey) { anthropicEl.value = data.anthropicKey; anthropicEl.classList.add('saved'); }
   whisperEl.value = data.whisperModel || 'base';
   languageEl.value = data.transcriptLanguage || 'auto';
   if (data.selectedModel) modelEl.value = data.selectedModel;
   useBridgeEl.checked = !!data.useBridge;
+  bridgeProviderEl.value = data.bridgeProvider === 'claude' ? 'claude' : 'codex';
   updateFlag();
   updateBridgeUI();
   updateHint();
@@ -154,6 +169,13 @@ useBridgeEl.addEventListener('change', () => {
   updateHint();
 });
 
+bridgeProviderEl.addEventListener('change', () => {
+  chrome.storage.local.set({ bridgeProvider: bridgeProviderEl.value });
+  updateBridgeUI();
+  updateHint();
+  refreshBridgeWarning();
+});
+
 // ── Bridge reachability check (blinking warning if bridge mode is on but the
 // local warm-bridge.js process isn't running) ────────────────────────────────
 const BRIDGE_HEALTH_URL = 'http://127.0.0.1:8787/health';
@@ -165,7 +187,10 @@ async function isBridgeReachable() {
     const timer = setTimeout(() => ctrl.abort(), 1200);
     const res = await fetch(BRIDGE_HEALTH_URL, { signal: ctrl.signal });
     clearTimeout(timer);
-    return res.ok;
+    if (!res.ok) return false;
+    const health = await res.json();
+    const selected = bridgeProviderEl.value === 'codex' ? 'codex' : 'claude';
+    return health?.providers?.[selected]?.ok === true;
   } catch {
     return false;
   }
@@ -177,11 +202,15 @@ async function refreshBridgeWarning() {
 }
 
 function updateBridgeUI() {
-  // In bridge mode the extension talks to the local warm bridge using your
-  // subscription, so the API key field is not required.
-  apiKeyField.style.display = useBridgeEl.checked ? 'none' : 'flex';
+  const local = useBridgeEl.checked;
+  const codex = local && bridgeProviderEl.value === 'codex';
+  // Local providers authenticate in their own Windows CLI; no API key is stored.
+  apiKeyField.style.display = local ? 'none' : 'flex';
+  bridgeProviderField.hidden = !local;
+  modelField.style.display = codex ? 'none' : 'flex';
+  codexModelHint.hidden = !codex;
 
-  if (useBridgeEl.checked) {
+  if (local) {
     refreshBridgeWarning();
     if (!bridgePollTimer) bridgePollTimer = setInterval(refreshBridgeWarning, 4000);
   } else {
@@ -194,7 +223,7 @@ function updateHint() {
   // Transcription runs on-device (Whisper via WebGPU) and needs no key. Only the
   // Claude credentials gate starting, unless the local subscription bridge is on.
   if (useBridgeEl.checked) {
-    keyHint.textContent = pt('hintBridge');
+    keyHint.textContent = pt(bridgeProviderEl.value === 'codex' ? 'hintCodex' : 'hintBridge');
     keyHint.className = 'key-hint ok';
     toggleBtn.disabled = false;
     return;
@@ -350,6 +379,7 @@ toggleBtn.addEventListener('click', async () => {
     transcriptLanguage: languageEl.value,
     selectedModel: modelEl.value,
     useBridge,
+    bridgeProvider: bridgeProviderEl.value,
   }, r));
 
   chrome.runtime.sendMessage({ type: 'START_FACTCHECK' }, (res) => {

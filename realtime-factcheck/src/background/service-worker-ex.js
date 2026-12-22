@@ -14,24 +14,26 @@ let WHISPER_MODEL = 'base';   // on-device Whisper size: 'tiny' | 'base' | 'smal
 // ── Model + routing config ────────────────────────────────────────────────────
 // Alias → Anthropic API model id (used only on the direct-API path).
 const MODEL_IDS = {
-  haiku:  'claude-haiku-4-5-20251001',
-  sonnet: 'claude-sonnet-4-5',   // API accepts the dated snapshot too; adjust if needed
-  opus:   'claude-opus-4-1',
+  haiku:  'claude-haiku-5-5',
+  sonnet: 'claude-sonnet-5-6',
+  opus:   'claude-opus-5-6',
 };
-let SELECTED_MODEL = 'haiku';           // 'haiku' | 'sonnet' | 'opus'
-let USE_BRIDGE = false;                 // true → use local subscription bridge
+let SELECTED_MODEL = 'haiku';           // direct/Claude bridge: haiku | sonnet | opus
+let USE_BRIDGE = false;                 // true → use a local subscription bridge
+let BRIDGE_PROVIDER = 'codex';          // 'codex' default | optional 'claude'
 let BRIDGE_URL = 'http://127.0.0.1:8787/v1/messages';
 
 async function loadKeys() {
   return new Promise(resolve => {
     chrome.storage.local.get(
-      ['anthropicKey', 'whisperModel', 'transcriptLanguage', 'selectedModel', 'useBridge', 'bridgeUrl'],
+      ['anthropicKey', 'whisperModel', 'transcriptLanguage', 'selectedModel', 'useBridge', 'bridgeProvider', 'bridgeUrl'],
       (data) => {
         ANTHROPIC_KEY = data.anthropicKey || '';
         WHISPER_MODEL = data.whisperModel || 'base';
         TRANSCRIPT_LANGUAGE = data.transcriptLanguage || 'auto';
         SELECTED_MODEL = data.selectedModel || 'haiku';
         USE_BRIDGE = data.useBridge === true;
+        BRIDGE_PROVIDER = data.bridgeProvider === 'claude' ? 'claude' : 'codex';
         BRIDGE_URL = data.bridgeUrl || 'http://127.0.0.1:8787/v1/messages';
         resolve();
       }
@@ -48,7 +50,7 @@ For each claim, evaluate it using your own knowledge and output a JSON array of 
 - "verdict": one of "TRUE", "SUBSTANTIALLY TRUE", "FALSE", "MISLEADING", "UNVERIFIABLE"
 - "confidence": one of "HIGH", "MEDIUM", "LOW"
 - "explanation": 1-2 sentence justification with the key facts
-- "speaker": name of who made the claim, or "Unknown" — NEVER "Speaker N"
+- "speaker": name of who made the claim, or "Unknown" (not an internal "Speaker N" label)
 - "speaker_confidence": one of "HIGH", "MEDIUM", "LOW" — how much conviction the speaker shows while making the claim, judged from their phrasing (hedging like "I think"/"maybe" = LOW; flat assertions = MEDIUM; emphatic certainty like "definitely"/"there is no question" = HIGH). Use the lexical analysis when provided.
 - "speaker_confidence_explanation": one short sentence justifying the speaker_confidence rating
 
@@ -70,7 +72,7 @@ const GROUNDED_PROMPT = `You are a fact-checker performing a second-pass verific
 
 You receive: the transcript context, the claim, and a preliminary "fast" verdict made without web access.
 
-FIRST, search the internet ("cerca con internet") with the WebSearch tool to gather current evidence for the claim — run one or more targeted queries and, if a result is decisive, open the page with WebFetch to confirm. Base your final verdict on the pages you actually read, not on the fast verdict alone.
+First search the web for current evidence on the claim, with one or more targeted queries. If a result is decisive and you can open pages, open it to confirm. Base your final verdict on what you actually found, not on the fast verdict alone.
 
 THEN output a JSON array containing ONE object with EXACTLY these fields:
 - "claim": the claim, restated concisely (max ~25 words)
@@ -78,7 +80,7 @@ THEN output a JSON array containing ONE object with EXACTLY these fields:
 - "confidence": one of "HIGH", "MEDIUM", "LOW"
 - "explanation": 1-2 sentences citing the strongest evidence you found
 - "sources": array of the actual result URLs you relied on (most relevant first, max 3). Use [] if you found nothing usable. Do NOT include social media, forums, or partisan advocacy sites.
-- "speaker": name of who made the claim, or "Unknown" — NEVER "Speaker N"
+- "speaker": name of who made the claim, or "Unknown" (not an internal "Speaker N" label)
 - "speaker_confidence": one of "HIGH", "MEDIUM", "LOW" — how much conviction the speaker shows while making the claim, judged from their phrasing in the transcript (hedging = LOW, flat assertion = MEDIUM, emphatic certainty = HIGH). Use the lexical analysis when provided.
 - "speaker_confidence_explanation": one short sentence justifying the speaker_confidence rating
 
@@ -141,8 +143,8 @@ function parseSpeakersFromTitle(title) {
 }
  
  
-// Low-quality / partisan domains to strip from the sources Claude returns.
-// The grounded prompt already tells Claude to avoid these; this is a
+// Low-quality / partisan domains to strip from model-provided sources.
+// The grounded prompt already tells the model to avoid these; this is a
 // defensive post-filter so a stray URL never reaches the overlay.
 const BLOCKED_DOMAINS = [
   'reddit.com', 'facebook.com', 'twitter.com', 'x.com',
@@ -157,7 +159,7 @@ const BLOCKED_DOMAINS = [
   'israelpolicyforum.org',
 ];
 
-// Sanitize the "sources" array Claude returns from its native web search:
+// Sanitize the "sources" array returned from native web search:
 // keep only real http(s) URLs, drop blocked domains, cap at 3.
 function cleanSources(sources) {
   if (!Array.isArray(sources)) return [];
@@ -165,8 +167,11 @@ function cleanSources(sources) {
   const out = [];
   for (const s of sources) {
     const url = typeof s === 'string' ? s.trim() : (s && s.url ? String(s.url).trim() : '');
-    if (!/^https?:\/\//i.test(url)) continue;
-    if (BLOCKED_DOMAINS.some(d => url.includes(d))) continue;
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { continue; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (BLOCKED_DOMAINS.some(d => host === d || host.endsWith(`.${d}`))) continue;
     if (seen.has(url)) continue;
     seen.add(url);
     out.push(url);
@@ -176,18 +181,28 @@ function cleanSources(sources) {
 }
 
 
-// ── Claude ────────────────────────────────────────────────────────────────────
- 
-// `webSearch` lets Claude use its NATIVE web search to ground the answer:
-//   • bridge  → send `web_search: true`; the bridge spawns `claude -p` with the
-//               WebSearch/WebFetch tools allowed ("cerca con internet").
+// ── AI providers ──────────────────────────────────────────────────────────────
+const AI_FETCH_TIMEOUT_MS = 135000;
+const activeAiControllers = new Set();
+
+function abortAiRequests() {
+  for (const controller of activeAiControllers) controller.abort();
+  activeAiControllers.clear();
+}
+
+// `webSearch` enables the selected provider's native web search:
+//   • bridge  → send `web_search: true`; Claude enables WebSearch/WebFetch,
+//               while Codex sets its built-in web search to live.
 //   • direct  → attach the Anthropic `web_search` server tool.
 // This replaces the old external Serper call entirely.
-async function callClaude(userMessage, systemPrompt, webSearch = false) {
+async function callAI(userMessage, systemPrompt, webSearch = false) {
   const alias = SELECTED_MODEL || 'haiku';
   const url = USE_BRIDGE ? BRIDGE_URL : 'https://api.anthropic.com/v1/messages';
-  // Bridge understands aliases directly; the direct API wants a concrete model id.
-  const model = USE_BRIDGE ? alias : (MODEL_IDS[alias] || MODEL_IDS.haiku);
+  // Codex is intentionally pinned by the bridge to GPT-5.6-Luna/no reasoning.
+  // Claude bridge understands aliases; the direct API needs a concrete model id.
+  const model = USE_BRIDGE && BRIDGE_PROVIDER === 'codex'
+    ? 'gpt-5.6-luna'
+    : (USE_BRIDGE ? alias : (MODEL_IDS[alias] || MODEL_IDS.haiku));
 
   const headers = { 'Content-Type': 'application/json' };
   if (!USE_BRIDGE) {
@@ -198,38 +213,72 @@ async function callClaude(userMessage, systemPrompt, webSearch = false) {
 
   const body = {
     model,
-    max_tokens: 768,
-    temperature: 0,
+    ...(USE_BRIDGE ? { provider: BRIDGE_PROVIDER } : {}),
+    // Thinking counts toward max_tokens: leave room for it plus the JSON answer.
+    max_tokens: 4096,
     system: systemPrompt,
     messages: [{ role: 'user', content: userMessage }],
   };
+  if (!USE_BRIDGE) {
+    body.output_config = { effort: 'low' };   // real-time pipeline: keep latency down
+    if (model !== MODEL_IDS.haiku) {          // Haiku 5.5 has no server-side fallback
+      headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+      body.fallbacks = 'default';
+    }
+  }
   if (webSearch) {
     if (USE_BRIDGE) {
       body.web_search = true;              // bridge flag → native `claude -p` web tools
     } else {
       body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }];
+      body.system = `${systemPrompt}\n\nThe current date is ${new Date().toISOString().slice(0, 10)}.`;
     }
   }
 
   let res;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), AI_FETCH_TIMEOUT_MS);
+  activeAiControllers.add(controller);
   try {
-    res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    res = await fetch(url, {
+      method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal,
+    });
   } catch (e) {
-    const msg = USE_BRIDGE
-      ? `Local bridge unreachable at ${url} — is warm-bridge.js running?`
-      : `Network error: ${e.message}`;
-    console.error('[claude]', msg);
-    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: msg }).catch(() => {});
+    const stopped = controller.signal.aborted;
+    const msg = stopped
+      ? 'AI request cancelled or timed out.'
+      : (USE_BRIDGE
+        ? `Local ${BRIDGE_PROVIDER === 'codex' ? 'Codex' : 'Claude'} bridge unreachable at ${url} — is warm-bridge.js running?`
+        : `Network error: ${e.message}`);
+    if (!stopped) {
+      console.error('[ai]', msg);
+      if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: msg }).catch(() => {});
+    }
     return '';
+  } finally {
+    clearTimeout(timeout);
+    activeAiControllers.delete(controller);
   }
 
-  const data = await res.json();
+  let data;
+  try { data = await res.json(); }
+  catch (_) {
+    console.error('[ai] invalid JSON response, HTTP', res.status);
+    return '';
+  }
   if (data.error) {
     const msg = data.error.message || 'Unknown API error';
-    console.error('[claude] API error:', msg);
+    console.error('[ai] API error:', msg);
     if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: msg }).catch(() => {});
     return '';
   }
+  if (data.stop_reason === 'refusal') {
+    const msg = `Request declined by the model (${data.stop_details?.category || 'no category'}).`;
+    console.warn('[ai]', msg);
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: msg }).catch(() => {});
+    return '';
+  }
+  if (data.stop_reason === 'max_tokens') console.warn('[ai] response cut off at max_tokens');
   // With web search the direct API returns multiple content blocks (tool use +
   // results + text); concatenate every text block so we don't miss the answer.
   const raw = Array.isArray(data.content)
@@ -295,18 +344,19 @@ const recentClaims   = new Map(); // key → [timestamp, originalClaim]
 const CLAIM_DEDUP_MS = 200000;
  
 function normalizeClaimKey(claim) {
-  return claim.toLowerCase()
-    .replace(/[^a-z0-9\s]/g, '')
-    .split(/\s+/)
-    .filter(w => w.length >= 4)
-    .sort()
-    .join(' ');
+  const tokens = String(claim || '').normalize('NFKC').toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/u)
+    .filter(Boolean);
+  const meaningful = tokens.filter(w => [...w].length >= 4);
+  return (meaningful.length ? meaningful : tokens).sort().join(' ');
 }
- 
+
 function isDuplicate(claim) {
   const key = normalizeClaimKey(claim);
+  if (!key) return false;
   const now = Date.now();
- 
+
   for (const [k, v] of recentClaims) {
     const t = Array.isArray(v) ? v[0] : v;
     if (now - t > CLAIM_DEDUP_MS) recentClaims.delete(k);
@@ -484,12 +534,12 @@ async function evaluateClaims(contextText, title, lexicalSummary, lexicalSnapsho
         `\n- Identify speakers using: (1) first-person language — when someone says "I", "my plan", "I intend to", they ARE the speaker — attribute the claim to the known participant whose policies match; (2) policy content — match stated positions to each participant's known platform; (3) cross-references — participants typically refer to each other by name.` +
         `\n- Use your knowledge of each named participant's background, policies, and public record to attribute correctly.` +
         `\n- If a moderator or third party is speaking, attribute to them if identifiable, otherwise use "Unknown".` +
-        `\n- NEVER output "Speaker N" or any [Speaker N] format in any field.`
-      : `\nIdentify speakers using first-person language, policy content, and speech patterns. Never output "Speaker N".`;
+        `\n- Keep [Speaker N] labels out of every field: they are internal and mean nothing to the viewer.`
+      : `\nIdentify speakers using first-person language, policy content, and speech patterns. Keep internal "Speaker N" labels out of the output.`;
  
     const displayLang = resolvedLanguage();
     const languageInstruction = displayLang && displayLang !== 'en'
-      ? `\nLANGUAGE REQUIREMENT: You MUST write the "claim" and "explanation" fields in ${displayLang}. This is mandatory regardless of what language your sources are in. Only the verdict values (TRUE, FALSE, etc) stay in English.`
+      ? `\nWrite the "claim" and "explanation" fields in Italian, whatever language the sources are in. Verdict values (TRUE, FALSE, etc) stay in English because the code matches on them.`
       : '';
  
     const titleContext = title
@@ -508,7 +558,7 @@ async function evaluateClaims(contextText, title, lexicalSummary, lexicalSnapsho
       : '';
  
     // fast Claude call — knowledge-only, no web (web tools stay off here for speed)
-    const raw     = await callClaude(
+    const raw     = await callAI(
       `${titleContext}Transcript: "${contextText}"${alreadyChecked}${lexicalContext}`,
       EVALUATE_PROMPT
     );
@@ -540,12 +590,25 @@ async function evaluateClaims(contextText, title, lexicalSummary, lexicalSnapsho
   }
 }
  
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 async function groundAndUpdate(contextText, fastResults, title, lexicalSummary, lexicalSnapshot, dominantSpeaker, dominantSpeakerId) {
   try {
     const dateCtx      = pageDate ? `\nDate: ${pageDate}` : '';
     const displayLang = resolvedLanguage();
     const languageInstruction = displayLang && displayLang !== 'en'
-      ? `\nLANGUAGE REQUIREMENT: You MUST write the "claim" and "explanation" fields in ${displayLang}. This is mandatory regardless of what language your sources are in. Only the verdict values (TRUE, FALSE, etc) stay in English.`
+      ? `\nWrite the "claim" and "explanation" fields in Italian, whatever language the sources are in. Verdict values (TRUE, FALSE, etc) stay in English because the code matches on them.`
       : '';
 
     const titleContext = title
@@ -553,11 +616,11 @@ async function groundAndUpdate(contextText, fastResults, title, lexicalSummary, 
       : languageInstruction ? `${languageInstruction}\n\n` : '';
     const lexicalContext = lexicalSummary ? `\n\nLexical analysis: ${lexicalSummary}` : '';
 
-    const groundedAll = await Promise.all(fastResults.map(async (fastResult) => {
+    const groundedAll = await mapWithConcurrency(fastResults, 2, async (fastResult) => {
       try {
         // Grounded pass: Claude searches the internet itself with its native
         // web tools (webSearch = true) — no pre-fetched evidence handed in.
-        const raw = await callClaude(
+        const raw = await callAI(
           `${titleContext}Transcript: "${contextText}"\n\nClaim to verify: "${fastResult.claim}"\nPreliminary (no-web) verdict: ${fastResult.verdict}\n\nSearch the internet now to verify this claim, then return the JSON.${lexicalContext}`,
           GROUNDED_PROMPT,
           true
@@ -576,16 +639,11 @@ async function groundAndUpdate(contextText, fastResults, title, lexicalSummary, 
           || (fastResult.speaker && !fastResult.speaker.match(/^Speaker\s*\d+$/i) ? fastResult.speaker : null)
           || (match.speaker && !match.speaker.match(/^Speaker\s*\d+$/i) ? match.speaker : null);
 
-        // code-level protection: never downgrade TRUE/SUBSTANTIALLY TRUE to MISLEADING or FALSE.
-        // The fast pass has full training knowledge; the grounded pass may over-index on a
-        // single search result. Only allow the grounded pass to upgrade or refine verdicts.
-        const fastWasTrue = fastResult.verdict === 'TRUE' || fastResult.verdict === 'SUBSTANTIALLY TRUE';
-        const groundedDowngrades = match.verdict === 'MISLEADING' || match.verdict === 'FALSE';
-        const finalVerdict = (fastWasTrue && groundedDowngrades) ? fastResult.verdict : match.verdict;
-
+        // The sourced pass is authoritative: unlike the preliminary no-web
+        // result, it may correct a TRUE/SUBSTANTIALLY TRUE hallucination.
         return {
           ...match,
-          verdict: finalVerdict,
+          verdict: match.verdict,
           sources: cleanSources(match.sources),
           pending: false,
           lexical: lexicalSnapshot,
@@ -599,7 +657,7 @@ async function groundAndUpdate(contextText, fastResults, title, lexicalSummary, 
         console.error('[grounded] error:', fastResult.claim.slice(0, 40), err);
         return null;
       }
-    }));
+    });
  
     const valid = groundedAll.filter(Boolean);
     if (valid.length && activeTabId) {
@@ -734,6 +792,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
  
 async function startFactCheck() {
   if (isCapturing) return;
+  abortAiRequests(); // cancel stale work from a previous session
  
   await loadKeys();
   // Transcription runs fully on-device (Whisper via WebGPU) — no STT key needed.
@@ -779,6 +838,7 @@ async function startFactCheck() {
 }
  
 function stopFactCheck() {
+  abortAiRequests();
   resetWindow();
   recentClaims.clear();
   pageTitle = '';

@@ -14,7 +14,7 @@
     <div class="status" id="status" data-i18n="statusInactive">Inactive</div>
 
     <div class="keys-section" id="keysSection">
-      <div class="key-field">
+      <div class="key-field" id="modelField">
         <label class="key-label" data-i18n="labelModel">Model</label>
         <select class="key-input key-select" id="modelSelect">
           <option value="haiku" data-i18n="optHaiku">Haiku — fastest, cheapest</option>
@@ -25,10 +25,18 @@
       <div class="key-field">
         <label class="key-toggle">
           <input type="checkbox" id="useBridge"/>
-          <span data-i18n="useBridge">Use local subscription (warm bridge)</span>
+          <span data-i18n="useBridge">Use a local subscription bridge</span>
         </label>
-        <div class="key-hint" id="bridgeHint" data-i18n="bridgeHint">Runs Claude via your subscription — start <code>warm-bridge.js</code> first.</div>
-        <div class="bridge-warning" id="bridgeWarning" data-i18n="bridgeWarnText" hidden>⚠ Bridge not running — start it (see README).</div>
+        <div id="bridgeProviderField" hidden>
+          <label class="key-label" for="bridgeProvider" data-i18n="labelBridgeProvider">Subscription provider</label>
+          <select class="key-input key-select" id="bridgeProvider">
+            <option value="codex" data-i18n="optBridgeCodex">ChatGPT — Codex CLI</option>
+            <option value="claude" data-i18n="optBridgeClaude">Claude Code</option>
+          </select>
+          <div class="key-hint" id="codexModelHint" data-i18n="codexModelHint" hidden>GPT-5.6 Luna · reasoning disabled</div>
+        </div>
+        <div class="key-hint" id="bridgeHint" data-i18n="bridgeHint">Start <code>warm-bridge.js</code> first.</div>
+        <div class="bridge-warning" id="bridgeWarning" data-i18n="bridgeWarnText" hidden>⚠ Local bridge/provider unavailable — see README.</div>
       </div>
       <div class="key-field" id="whisperModelField">
         <label class="key-label" data-i18n="labelWhisper">Transcription (local, WebGPU)</label>

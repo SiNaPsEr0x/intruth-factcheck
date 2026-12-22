@@ -19,7 +19,7 @@ Fa parte di un progetto di ricerca più ampio che studia come l'inganno nel disc
 ### Novità principali
 
 - **Trascrizione on-device con Whisper (WebGPU)** — la trascrizione ora gira interamente nel tuo browser tramite Whisper (ONNX) su WebGPU, con Transformers.js. Niente servizi cloud di speech-to-text, niente chiave STT. (Deepgram è stato rimosso.)
-- **Due modi per usare il modello** — la tua **API key Anthropic** (bring-your-own-key) *oppure* il tuo **abbonamento Claude** tramite un piccolo bridge locale (`warm-bridge.js`) e la CLI di Claude Code.
+- **Tre modalità per usare il modello** — la tua **API key Anthropic**, il tuo **abbonamento Claude** tramite Claude Code, oppure il tuo **abbonamento ChatGPT** tramite Codex CLI. Le due subscription usano il bridge locale `warm-bridge.js`.
 - **Supporto multilingua** — funziona su dibattiti in una qualunque delle lingue selezionabili; interfaccia dell'overlay ed export localizzati in italiano/inglese.
 
 ### Come funziona
@@ -50,31 +50,38 @@ Fa parte di un progetto di ricerca più ampio che studia come l'inganno nel disc
 
 ### Modello e chiavi
 
-Nel popup puoi scegliere il modello Claude — **Haiku** (più veloce/economico), **Sonnet** (bilanciato) o **Opus** (più capace) — e come chiamarlo:
+Nel popup puoi scegliere il provider. Per Anthropic/Claude Code restano disponibili **Haiku**, **Sonnet** e **Opus**; il provider ChatGPT usa sempre **GPT-5.6 Luna con reasoning disattivato**:
 
 - **API key Anthropic** (default): incolli la tua chiave `sk-ant-…` nel popup; la richiesta va direttamente a `api.anthropic.com`.
-- **Abbonamento locale (warm bridge)**: spunti *"Use local subscription (warm bridge)"*; l'estensione parla con `http://127.0.0.1:8787` e nessuna chiave viene richiesta.
+- **Abbonamento Claude Code**: abiliti il bridge locale e scegli *Claude Code*; nessuna API key viene richiesta.
+- **Abbonamento ChatGPT**: abiliti il bridge locale e scegli *ChatGPT — Codex CLI*; il bridge esegue `codex exec` one-shot con `gpt-5.6-luna`, `model_reasoning_effort=none` e la tua autenticazione ChatGPT.
 
-### Warm bridge (usare l'abbonamento Claude)
+### Bridge locale (Claude Code o ChatGPT/Codex)
 
-`bridge/warm-bridge.js` è un piccolo server HTTP locale che espone la stessa forma della Messages API di Anthropic, ma dietro le quinte invoca la CLI di **Claude Code** — così usi il tuo **abbonamento** invece di una API key a consumo. Ogni richiesta lancia un processo `claude -p` indipendente (one-shot, in parallelo).
+`bridge/warm-bridge.js` è un adapter HTTP locale. Può invocare una CLI Windows nativa in modalità one-shot:
 
-> ⚡ **In breve — cosa devi avviare/configurare:**
-> 1. **Installa e autentica Claude Code** (una tantum): `claude login`.
-> 2. **Avvia il bridge** ad ogni sessione, in un terminale che resti aperto: `node bridge/warm-bridge.js`.
-> 3. **Nel popup dell'estensione**, spunta *"Use local subscription (warm bridge)"*.
->
-> Il bridge **non si avvia da solo** insieme all'estensione: va lanciato a mano ogni volta. Se dimentichi il passo 2 (o il bridge si è chiuso), il popup mostra un avviso ⚠ **lampeggiante** finché non lo avvii e non torna raggiungibile.
+- **Claude Code**: `claude -p`, usando l'abbonamento Claude;
+- **ChatGPT/Codex**: `codex exec`, usando il login ChatGPT. Questo percorso è fissato a **GPT-5.6 Luna**, `model_reasoning_effort=none`, sessione `--ephemeral`; la ricerca web è disattivata nel pass veloce e `live` nel pass grounded.
 
-**Prerequisiti (una tantum):**
+**Windows (PowerShell, una tantum):**
 
-1. installa Claude Code e accedi una volta: `claude` (oppure `claude login`). La CLI conserva le credenziali dell'abbonamento; il bridge non gestisce alcun token.
-2. avvia il bridge: `node bridge/warm-bridge.js` — all'avvio fa un piccolo round-trip reale per confermare che l'autenticazione funzioni.
-3. nel popup dell'estensione spunta *"Use local subscription (warm bridge)"*.
+```powershell
+npm install -g @openai/codex@latest
+codex.cmd login
+codex.cmd login status   # deve mostrare: Logged in using ChatGPT
+```
 
-**Override via variabili d'ambiente (tutte opzionali):** `BRIDGE_PORT` (default 8787), `BRIDGE_HOST` (default 127.0.0.1), `REQ_TIMEOUT` (default 120000 ms), `VERIFY_TIMEOUT` (self-check all'avvio), `CLAUDE_BIN` (percorso della CLI). Endpoint di stato: `GET /health`.
+Installa/autentica analogamente Claude Code soltanto se vuoi usare anche quel provider. Poi, dalla root del progetto, avvia il bridge in un terminale Windows che resti aperto:
 
-> `max_tokens` e `temperature` della richiesta vengono ignorati (la CLI `claude -p` non li espone). Questo è uno strumento **personale / di sviluppo**: non è distribuibile ad altri utenti (ognuno avrebbe bisogno di Claude Code + il bridge sul proprio PC).
+```powershell
+node .\bridge\warm-bridge.js
+```
+
+Nel popup abilita il bridge locale: **ChatGPT — Codex CLI è il provider predefinito**; Claude Code resta opzionale. Il bridge non parte automaticamente insieme all'estensione. Codex CLI **0.147.0 o successiva** è consigliata.
+
+**Override opzionali:** `BRIDGE_PORT` (8787), `BRIDGE_HOST` (127.0.0.1), `REQ_TIMEOUT` (120000 ms), `MAX_INFLIGHT` (2), `CLAUDE_BIN`, `CODEX_BIN`. Stato: `GET /health`.
+
+> Le subscription mantengono i propri limiti e quote. `--ephemeral` evita di salvare la sessione Codex sul computer, ma transcript e prompt vengono comunque inviati rispettivamente ad Anthropic o OpenAI: il bridge è locale, il modello non è on-device.
 
 ### Lingue
 
@@ -121,7 +128,7 @@ es.
 
 ### Privacy
 
-Fornisci tu le tue credenziali: non ho accesso ad esse. La trascrizione avviene **localmente** nel tuo browser (Whisper). Con la tua API key, i dati del transcript vengono inviati direttamente al servizio AI da te configurato per generare i fact-check; con il warm bridge la richiesta resta sulla tua macchina (verso la tua CLI Claude Code). Vedi la privacy policy sul web store per i dettagli completi.
+Fornisci tu le tue credenziali: non ho accesso ad esse. La trascrizione avviene **localmente** nel browser (Whisper), ma il fact-check non è on-device: transcript, titolo e contesto vengono inviati ad **Anthropic** con API/Claude Code oppure a **OpenAI** con ChatGPT/Codex. Il bridge e le credenziali restano locali; l'inferenza avviene sui server del provider. Vedi la privacy policy sul web store per i dettagli completi.
 
 ### Permessi
 
@@ -132,7 +139,7 @@ Fornisci tu le tue credenziali: non ho accesso ad esse. La trascrizione avviene 
 
 Host permissions: `api.anthropic.com` (API Claude), `huggingface.co` / `*.hf.co` (download dei modelli Whisper), Google Fonts, e `127.0.0.1:8787` / `localhost:8787` (bridge locale). La CSP abilita `wasm-unsafe-eval` per il runtime ONNX.
 
-> Nota: la ricerca web di supporto (grounding) usa la **ricerca web nativa di Claude** — nessun servizio esterno. Con il warm bridge, la seconda passata invoca `claude -p` con lo strumento `WebSearch` abilitato (l'equivalente di scrivere "cerca con internet"); con l'API diretta usa lo strumento server `web_search` di Anthropic. Non serve alcuna chiave Serper/SerpAPI.
+> Nota: il grounding usa la ricerca web nativa del provider: `WebSearch` con Claude Code, `web_search="live"` con Codex, oppure il tool server `web_search` dell'API Anthropic. Non serve alcuna chiave Serper/SerpAPI.
 
 ### Limitazioni e avvertenze
 
@@ -141,7 +148,7 @@ Il fact-checking è per natura imperfetto! I verdetti generati possono a volte e
 ### Requisiti
 
 - Chrome Manifest V3 / browser Chromium moderno con supporto **WebGPU**
-- chiave API AI fornita dall'utente **oppure** Claude Code + `warm-bridge.js` per l'abbonamento locale
+- chiave API Anthropic **oppure** Claude Code/Codex CLI + `warm-bridge.js` per un abbonamento Claude/ChatGPT
 
 ### Licenza
 
@@ -160,7 +167,7 @@ This is part of a bigger research project assessing how deception in political s
 ### What's new
 
 - **On-device Whisper transcription (WebGPU)** — transcription now runs entirely in your browser via Whisper (ONNX) on WebGPU, using Transformers.js. No cloud speech-to-text, no STT key. (Deepgram was removed.)
-- **Two ways to run the model** — your own **Anthropic API key** (bring-your-own-key) *or* your **Claude subscription** through a tiny local bridge (`warm-bridge.js`) and the Claude Code CLI.
+- **Three ways to run the model** — your own **Anthropic API key**, your **Claude subscription** through Claude Code, or your **ChatGPT subscription** through Codex CLI. Both subscription modes use the local `warm-bridge.js` adapter.
 - **Multilingual support** — works on debates in any of the selectable languages; the overlay UI and export are localized in English/Italian.
 
 ### How it works
@@ -191,31 +198,38 @@ This is part of a bigger research project assessing how deception in political s
 
 ### Model & keys
 
-In the popup you choose the Claude model — **Haiku** (fastest/cheapest), **Sonnet** (balanced), or **Opus** (most capable) — and how to call it:
+In the popup you choose the provider. Anthropic/Claude Code can use **Haiku**, **Sonnet**, or **Opus**; the ChatGPT provider is pinned to **GPT-5.6 Luna with reasoning disabled**:
 
 - **Anthropic API key** (default): paste your `sk-ant-…` key in the popup; the request goes straight to `api.anthropic.com`.
-- **Local subscription (warm bridge)**: check *"Use local subscription (warm bridge)"*; the extension talks to `http://127.0.0.1:8787` and no key is required.
+- **Claude Code subscription**: enable the local bridge and select *Claude Code*; no API key is required.
+- **ChatGPT subscription**: enable the local bridge and select *ChatGPT — Codex CLI*; the bridge runs one-shot `codex exec` with `gpt-5.6-luna`, `model_reasoning_effort=none`, and your ChatGPT login.
 
-### Warm bridge (use your Claude subscription)
+### Local bridge (Claude Code or ChatGPT/Codex)
 
-`bridge/warm-bridge.js` is a tiny local HTTP server that exposes the same shape as the Anthropic Messages API but, behind the scenes, invokes the **Claude Code** CLI — so you use your **subscription** instead of a metered API key. Each request spawns an independent `claude -p` process (one-shot, in parallel).
+`bridge/warm-bridge.js` is a local HTTP adapter. It can invoke either native Windows CLI in one-shot mode:
 
-> ⚡ **TL;DR — what you need to start/configure:**
-> 1. **Install and log in to Claude Code** (one time): `claude login`.
-> 2. **Start the bridge** every session, in a terminal you leave running: `node bridge/warm-bridge.js`.
-> 3. **In the extension popup**, check *"Use local subscription (warm bridge)"*.
->
-> The bridge does **not** start on its own together with the extension — you have to launch it by hand each time. If you forget step 2 (or the bridge process died), the popup shows a **blinking** ⚠ warning until you start it and it becomes reachable again.
+- **Claude Code**: `claude -p`, using a Claude subscription;
+- **ChatGPT/Codex**: `codex exec`, using the ChatGPT login. This path is pinned to **GPT-5.6 Luna**, `model_reasoning_effort=none`, and an `--ephemeral` session; web search is disabled for the fast pass and set to `live` for the grounded pass.
 
-**Prerequisites (one time):**
+**Windows setup (PowerShell, once):**
 
-1. install Claude Code and log in once: `claude` (or `claude login`). The CLI stores your subscription credentials; the bridge manages no token.
-2. start the bridge: `node bridge/warm-bridge.js` — on start it does one small real round-trip to confirm auth works.
-3. in the extension popup, check *"Use local subscription (warm bridge)"*.
+```powershell
+npm install -g @openai/codex@latest
+codex.cmd login
+codex.cmd login status   # must show: Logged in using ChatGPT
+```
 
-**Env overrides (all optional):** `BRIDGE_PORT` (default 8787), `BRIDGE_HOST` (default 127.0.0.1), `REQ_TIMEOUT` (default 120000 ms), `VERIFY_TIMEOUT` (startup self-check), `CLAUDE_BIN` (CLI path). Status endpoint: `GET /health`.
+Install/authenticate Claude Code only if you also want that provider. Then start the bridge from the repository root in a Windows terminal that remains open:
 
-> The request's `max_tokens` and `temperature` are ignored (the `claude -p` CLI doesn't expose them). This is a **personal / dev tool**: it is not distributable to other users (each would need Claude Code + the bridge on their own PC).
+```powershell
+node .\bridge\warm-bridge.js
+```
+
+**ChatGPT — Codex CLI is the default local provider** in the popup; Claude Code remains optional. The bridge does not start automatically with the extension. Codex CLI **0.147.0 or newer** is recommended.
+
+**Optional overrides:** `BRIDGE_PORT` (8787), `BRIDGE_HOST` (127.0.0.1), `REQ_TIMEOUT` (120000 ms), `MAX_INFLIGHT` (2), `CLAUDE_BIN`, and `CODEX_BIN`. Status: `GET /health`.
+
+> Subscription limits and quotas still apply. `--ephemeral` prevents saving the Codex session locally, but transcript and prompts are still sent to Anthropic or OpenAI respectively: the adapter is local; the model is not on-device.
 
 ### Languages
 
@@ -262,7 +276,7 @@ i.e.
 
 ### Privacy
 
-You provide your own credentials — I have no access to them. Transcription happens **locally** in your browser (Whisper). With your API key, transcript data is sent directly to the AI service you configured to generate fact-check results; with the warm bridge, the request stays on your machine (to your own Claude Code CLI). See the privacy policy on the web store for complete details.
+You provide your own credentials — I have no access to them. Transcription happens **locally** in your browser (Whisper), but fact-checking is not on-device: transcript, title, and context are sent to **Anthropic** through the API/Claude Code or to **OpenAI** through ChatGPT/Codex. The adapter and credentials remain local; inference runs on the provider's servers. See the web-store privacy policy for full details.
 
 ### Permissions
 
@@ -273,7 +287,7 @@ You provide your own credentials — I have no access to them. Transcription hap
 
 Host permissions: `api.anthropic.com` (Claude API), `huggingface.co` / `*.hf.co` (Whisper model downloads), Google Fonts, and `127.0.0.1:8787` / `localhost:8787` (local bridge). The CSP enables `wasm-unsafe-eval` for the ONNX runtime.
 
-> Note: supporting web search (grounding) uses **Claude's native web search** — no external service. With the warm bridge, the second pass invokes `claude -p` with the `WebSearch` tool enabled (the equivalent of typing "search the internet"); with the direct API it uses Anthropic's server-side `web_search` tool. No Serper/SerpAPI key required.
+> Note: grounding uses the selected provider's native web search: `WebSearch` with Claude Code, `web_search="live"` with Codex, or Anthropic API's server-side `web_search` tool. No Serper/SerpAPI key is required.
 
 ### Limitations and warnings
 
@@ -282,7 +296,7 @@ Fact-checking is inherently imperfect! Generated verdicts may occasionally be in
 ### Requirements
 
 - Chrome Manifest V3 / modern Chromium-based browser with **WebGPU** support
-- user-provided AI API key **or** Claude Code + `warm-bridge.js` for the local subscription
+- user-provided Anthropic API key **or** Claude Code/Codex CLI + `warm-bridge.js` for a Claude/ChatGPT subscription
 
 ### License
 

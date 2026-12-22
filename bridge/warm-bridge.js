@@ -1,17 +1,15 @@
 #!/usr/bin/env node
 /*
- * InTruth — Local Claude Bridge for Claude Code
+ * InTruth — Local subscription bridge for Claude Code and ChatGPT/Codex
  * ------------------------------------------------------------------
- * A tiny local HTTP server that lets the InTruth browser extension use
- * your Claude *subscription* (via the Claude Code CLI) instead of a paid
- * API key.
+ * A local HTTP adapter that lets InTruth use either a Claude subscription
+ * through Claude Code or a ChatGPT subscription through Codex CLI.
  *
  * HOW IT WORKS
- *   Extension  ──POST──▶  this bridge  ──▶  claude -p (CLI)  ──▶  subscription
+ *   Extension ──POST──▶ bridge ──▶ claude -p / codex exec ──▶ subscription
  *
- * Each incoming request spawns its own short-lived `claude -p` process
- * (a "one-shot" invocation with a fresh, independent context) and returns
- * that process's reply. Requests are independent and can run in parallel.
+ * Each request spawns one short-lived CLI process with a fresh context and
+ * returns its reply. Requests are independent, with bounded concurrency.
  *
  * (Historical note: an earlier version kept a warm *pool* of persistent
  * Claude Code processes to shave the CLI's cold-start latency. That design
@@ -21,34 +19,34 @@
  *
  * The bridge speaks the SAME request/response shape as the Anthropic
  * Messages API, so the extension only has to swap the URL:
- *   IN  : { model, max_tokens, temperature, system, messages:[{role,content}], web_search }
+ *   IN  : { provider:"claude"|"codex", model, system, messages, web_search }
  *   OUT : { content: [ { type:"text", text:"..." } ] }
  *   ERR : { error: { message:"..." } }
  *
- *   NOTE: `max_tokens` and `temperature` are accepted but IGNORED — the
- *   `claude -p` CLI does not expose either, so only `model`, `system`, and
- *   the last user message from `messages` are used.
+ *   NOTE: `max_tokens` and `temperature` are accepted for compatibility but
+ *   ignored by both CLI adapters. Codex is pinned to GPT-5.6 Luna with
+ *   reasoning disabled; Claude maps the requested alias.
  *
  *   WEB SEARCH: set `web_search: true` (or pass an Anthropic-style `tools`
- *   array containing a web_search tool) to let Claude use its NATIVE
- *   WebSearch/WebFetch tools during the turn — the same mechanism as typing
- *   "cerca con internet" in a normal `claude -p` prompt. When off (default)
- *   those tools are explicitly disallowed so knowledge-only calls stay fast.
+ *   array containing a web_search tool) to enable native grounding: Claude uses
+ *   WebSearch/WebFetch; Codex uses `web_search="live"`. When off, both fast
+ *   paths keep web search disabled.
  *   This replaces the old external Serper/SerpAPI search entirely.
  *
  * PREREQUISITES (one time)
  *   1. Install Claude Code and log in once:  claude   (or `claude login`).
  *      The CLI stores your subscription credentials itself; the bridge just
  *      spawns `claude`, which picks them up automatically. No token to manage.
- *   2. node bridge/warm-bridge.js
- *        → on start it does one real round-trip to confirm auth works
+ *   2. For ChatGPT: install Codex CLI and run `codex login`
+ *   3. node bridge/warm-bridge.js
  *
  * ENV OVERRIDES (all optional)
  *   BRIDGE_PORT   default 8787
  *   BRIDGE_HOST   default 127.0.0.1
- *   CLAUDE_BIN    default "claude" ("claude.exe" resolved automatically on win)
+ *   CLAUDE_BIN    optional Claude CLI path
+ *   CODEX_BIN     optional native Codex executable path
+ *   MAX_INFLIGHT default 2
  *   REQ_TIMEOUT   default 120000 (ms)
- *   VERIFY_TIMEOUT default 90000 (ms, startup self-check only)
  *
  * NOTE: This is a personal / dev tool. It is NOT distributable to other
  * users (they would each need Claude Code + the bridge on their own PC).
@@ -66,10 +64,9 @@ const { spawn } = require('child_process');
 const PORT = parseInt(process.env.BRIDGE_PORT || '8787', 10);
 const HOST = process.env.BRIDGE_HOST || '127.0.0.1';
 const REQ_TIMEOUT = parseInt(process.env.REQ_TIMEOUT || '120000', 10);
-// Startup self-check budget. Must comfortably exceed a cold `claude` launch:
-// the first invocation after boot can be slow under CPU/disk contention.
-// This is only the self-check — real requests use REQ_TIMEOUT.
-const VERIFY_TIMEOUT = parseInt(process.env.VERIFY_TIMEOUT || '90000', 10);
+const MAX_INFLIGHT = Math.max(1, parseInt(process.env.MAX_INFLIGHT || '2', 10));
+const CODEX_MODEL = 'gpt-5.6-luna';
+const CODEX_REASONING_EFFORT = 'none';
 const IS_WIN = process.platform === 'win32';
 // Find the claude binary. On this machine it's an .exe under ~\.local\bin,
 // not a .cmd on PATH — so probe the usual spots before falling back to PATH.
@@ -88,12 +85,35 @@ function resolveClaudeBin() {
   return 'claude';
 }
 const CLAUDE_BIN = resolveClaudeBin();
-// Only .cmd/.bat shims must go through a shell on Windows; a real .exe is spawned
-// directly. Avoiding shell for the .exe silences DEP0190 (args + shell:true) and
-// removes the arg-escaping security concern entirely.
+
+// Resolve the native Codex binary rather than the npm .cmd shim. This matters on
+// Windows: prompts are untrusted transcript text and must never cross a shell.
+function resolveCodexBin() {
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  if (IS_WIN) {
+    const home = process.env.USERPROFILE || os.homedir();
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const platform = process.arch === 'arm64' ? 'arm64' : 'x64';
+    const rustArch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    for (const c of [
+      path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'node_modules', '@openai',
+        `codex-win32-${platform}`, 'vendor', `${rustArch}-pc-windows-msvc`, 'bin', 'codex.exe'),
+      path.join(home, '.local', 'bin', 'codex.exe'),
+    ]) {
+      try { if (fs.existsSync(c)) return c; } catch (_) {}
+    }
+    return 'codex.exe';
+  }
+  return 'codex';
+}
+const CODEX_BIN = resolveCodexBin();
+
+// Only legacy Claude .cmd/.bat shims need a shell. Codex is always resolved to
+// its native executable and receives the prompt over stdin.
 const _binExt = path.extname(CLAUDE_BIN).toLowerCase();
 const NEEDS_SHELL = IS_WIN && (_binExt === '.cmd' || _binExt === '.bat');
-const WORKDIR = os.tmpdir(); // run outside any project → no CLAUDE.md / project MCP
+const WORKDIR = os.tmpdir(); // Claude runs outside any project → no CLAUDE.md / project MCP
+const CODEX_WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'intruth-codex-'));
 
 // No token management here: `claude` is already logged in on this machine and
 // reads its own stored subscription credentials. The spawned processes inherit
@@ -101,7 +121,7 @@ const WORKDIR = os.tmpdir(); // run outside any project → no CLAUDE.md / proje
 
 // Empty MCP config so --strict-mcp-config loads *nothing* (faster init, no plugins).
 // Must include an (empty) "mcpServers" record — claude rejects a bare "{}".
-const EMPTY_MCP = path.join(os.tmpdir(), 'intruth-empty-mcp.json');
+const EMPTY_MCP = path.join(CODEX_WORKDIR, 'empty-mcp.json');
 try {
   fs.writeFileSync(EMPTY_MCP, '{"mcpServers":{}}');
 } catch (e) {
@@ -110,9 +130,42 @@ try {
   log(`⚠ could not write empty MCP config at ${EMPTY_MCP}: ${(e && e.message) || e}`);
 }
 
+// Codex structured-output schemas. The grounded pass additionally requires sources.
+function verdictSchema(withSources) {
+  const properties = {
+    claim: { type: 'string' },
+    verdict: { type: 'string', enum: ['TRUE', 'SUBSTANTIALLY TRUE', 'FALSE', 'MISLEADING', 'UNVERIFIABLE'] },
+    confidence: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] },
+    explanation: { type: 'string' },
+    speaker: { type: 'string' },
+    speaker_confidence: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] },
+    speaker_confidence_explanation: { type: 'string' },
+  };
+  if (withSources) properties.sources = { type: 'array', items: { type: 'string' }, maxItems: 3 };
+  return {
+    type: 'object',
+    properties: {
+      results: {
+        type: 'array',
+        items: {
+          type: 'object', properties,
+          required: Object.keys(properties),
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['results'],
+    additionalProperties: false,
+  };
+}
+const CODEX_FAST_SCHEMA = path.join(CODEX_WORKDIR, 'fast-schema.json');
+const CODEX_WEB_SCHEMA = path.join(CODEX_WORKDIR, 'web-schema.json');
+fs.writeFileSync(CODEX_FAST_SCHEMA, JSON.stringify(verdictSchema(false)), { mode: 0o600 });
+fs.writeFileSync(CODEX_WEB_SCHEMA, JSON.stringify(verdictSchema(true)), { mode: 0o600 });
+
 // Track every temp file we create so it gets removed when node exits.
-// (WORKDIR is the OS temp *dir* used as cwd — never delete that, only our files.)
-const TEMP_FILES = [EMPTY_MCP];
+// WORKDIR is the OS temp directory and is never removed; CODEX_WORKDIR is ours.
+const TEMP_FILES = [EMPTY_MCP, CODEX_FAST_SCHEMA, CODEX_WEB_SCHEMA];
 let _cleanedUp = false;
 function cleanupTempFiles() {
   if (_cleanedUp) return;
@@ -120,6 +173,7 @@ function cleanupTempFiles() {
   for (const f of TEMP_FILES) {
     try { fs.unlinkSync(f); } catch (_) {}
   }
+  try { fs.rmSync(CODEX_WORKDIR, { recursive: true, force: true }); } catch (_) {}
 }
 // Runs on any normal or explicit exit; unlinkSync is safe in an 'exit' handler.
 process.on('exit', cleanupTempFiles);
@@ -134,7 +188,33 @@ function mapModel(m) {
 }
 
 // ── One-shot invocation ─────────────────────────────────────────────────────
-// Each request spawns its own short-lived `claude -p` (no persistent session).
+const CHILDREN = new Set();
+
+function killProcessTree(child) {
+  if (!child || child.killed) return;
+  if (IS_WIN && child.pid) {
+    try {
+      spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore', windowsHide: true,
+      });
+      return;
+    } catch (_) {}
+  }
+  try { child.kill('SIGKILL'); } catch (_) {}
+}
+
+function minimalCodexEnv() {
+  const keep = [
+    'PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+    'PROGRAMDATA', 'TEMP', 'TMP', 'HOMEDRIVE', 'HOMEPATH', 'COMSPEC', 'PATHEXT',
+    'CODEX_HOME', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  ];
+  const env = {};
+  for (const key of keep) if (process.env[key] !== undefined) env[key] = process.env[key];
+  return env;
+}
+
+// Each request spawns its own short-lived CLI process (no persistent session).
 // `--setting-sources project` skips USER settings (where enabledPlugins lives)
 // so the claude-mem `SessionStart` hook — which hangs a persistent session —
 // never loads; auth still comes from the keychain, read independently of
@@ -158,8 +238,12 @@ function spawnOneShot(model, text, signal, opts = {}) {
     // Gate the native web tools per request. Enabling them lets Claude search
     // the internet itself ("cerca con internet") instead of us handing it
     // pre-fetched Serper snippets; disabling them keeps the fast pass offline.
-    opts.webSearch ? '--allowedTools'    : '--disallowedTools',
-    'WebSearch,WebFetch',
+    // `--tools` limits which built-in tools exist at all. It matters because
+    // permissions are skipped and the prompt carries untrusted transcript text.
+    // Under a shell (.cmd shim) an empty argument would be dropped, so quote it.
+    ...(opts.webSearch
+      ? ['--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch']
+      : ['--tools', NEEDS_SHELL ? '""' : '']),
   ];
   return new Promise((resolve, reject) => {
     let child;
@@ -168,13 +252,15 @@ function spawnOneShot(model, text, signal, opts = {}) {
         cwd: WORKDIR,
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: NEEDS_SHELL,   // only .cmd/.bat shims need a shell; .exe spawns directly
-        env: process.env,     // inherit stored subscription credentials
+        env: process.env,     // Claude reads its own stored subscription credentials
+        windowsHide: true,
       });
+      CHILDREN.add(child);
     } catch (e) { return reject(e); }
 
     // Kill the child if the caller aborts (timeout). 'exit' still fires after a
     // kill, so the normal exit handler settles the promise.
-    const onAbort = () => { try { child.kill('SIGKILL'); } catch (_) {} };
+    const onAbort = () => killProcessTree(child);
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
@@ -190,8 +276,9 @@ function spawnOneShot(model, text, signal, opts = {}) {
       stderr += c.toString('utf8');
       if (stderr.length > 4000) stderr = stderr.slice(-4000);
     });
-    child.on('error', (e) => { cleanupSignal(); reject(e); });
+    child.on('error', (e) => { CHILDREN.delete(child); cleanupSignal(); reject(e); });
     child.on('exit', (code) => {
+      CHILDREN.delete(child);
       cleanupSignal();
       let parsed = null;
       try { parsed = JSON.parse(stdout); } catch (_) {}
@@ -222,6 +309,8 @@ async function runOnce(model, text, signal, opts = {}, retry = 1) {
 async function runWithTimeout(model, text, ms, opts = {}) {
   const controller = new AbortController();
   let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (opts.signal) opts.signal.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, ms);
   try {
     return await runOnce(model, text, controller.signal, opts);
@@ -230,6 +319,157 @@ async function runWithTimeout(model, text, ms, opts = {}) {
     throw e;
   } finally {
     clearTimeout(timer);
+    if (opts.signal) opts.signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+let codexRunId = 0;
+function spawnCodexOneShot(text, signal, opts = {}) {
+  const outputFile = path.join(CODEX_WORKDIR, `result-${process.pid}-${++codexRunId}.json`);
+  TEMP_FILES.push(outputFile);
+  const schemaFile = opts.webSearch ? CODEX_WEB_SCHEMA : CODEX_FAST_SCHEMA;
+  const args = [
+    'exec',
+    '--ephemeral',                 // never persist transcripts/session history locally
+    '--ignore-user-config',        // do not load plugins or user MCP/config
+    '--ignore-rules',              // do not load project/user execpolicy rules
+    '--skip-git-repo-check',
+    '--sandbox', 'read-only',
+    '--model', CODEX_MODEL,
+    '--disable', 'shell_tool',
+    '--disable', 'unified_exec',
+    '-c', `model_reasoning_effort="${CODEX_REASONING_EFFORT}"`,
+    '-c', `web_search="${opts.webSearch ? 'live' : 'disabled'}"`,
+    '-c', 'mcp_servers={}',
+    '--output-schema', schemaFile,
+    '--output-last-message', outputFile,
+    '--json',
+    '--color', 'never',
+    '-C', CODEX_WORKDIR,
+    '-',                            // prompt arrives on stdin, never as a shell argument
+  ];
+
+  return new Promise((resolve, reject) => {
+    let child;
+    let stdout = '', stderr = '', eventBuffer = '', lastAgentMessage = '';
+    let sawWebSearch = false;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      try { fs.unlinkSync(outputFile); } catch (_) {}
+      const tracked = TEMP_FILES.indexOf(outputFile);
+      if (tracked >= 0) TEMP_FILES.splice(tracked, 1);
+      fn(value);
+    };
+    try {
+      child = spawn(CODEX_BIN, args, {
+        cwd: CODEX_WORKDIR,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        env: minimalCodexEnv(),
+        windowsHide: true,
+      });
+      CHILDREN.add(child);
+    } catch (e) {
+      finish(reject, e);
+      return;
+    }
+
+    const onAbort = () => killProcessTree(child);
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanupSignal = () => {
+      if (signal) { try { signal.removeEventListener('abort', onAbort); } catch (_) {} }
+    };
+
+    const consumeEventLine = (line) => {
+      if (!line.trim()) return;
+      let event;
+      try { event = JSON.parse(line); } catch (_) { return; }
+      const item = event && event.item;
+      if ((event.type === 'item.started' || event.type === 'item.completed') && item?.type === 'web_search') {
+        sawWebSearch = true;
+      }
+      if (event.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string') {
+        lastAgentMessage = item.text.trim();
+      }
+    };
+    child.stdout.on('data', (c) => {
+      const chunk = c.toString('utf8');
+      stdout += chunk;
+      if (stdout.length > 1000000) stdout = stdout.slice(-1000000);
+      eventBuffer += chunk;
+      let newline;
+      while ((newline = eventBuffer.indexOf('\n')) >= 0) {
+        consumeEventLine(eventBuffer.slice(0, newline));
+        eventBuffer = eventBuffer.slice(newline + 1);
+      }
+      if (eventBuffer.length > 1000000) eventBuffer = eventBuffer.slice(-1000000);
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+      if (stderr.length > 12000) stderr = stderr.slice(-12000);
+    });
+    child.on('error', (e) => {
+      CHILDREN.delete(child);
+      cleanupSignal();
+      finish(reject, e);
+    });
+    child.on('exit', (code) => {
+      CHILDREN.delete(child);
+      cleanupSignal();
+      if (eventBuffer.trim()) consumeEventLine(eventBuffer);
+      let result = '';
+      try { result = fs.readFileSync(outputFile, 'utf8').trim(); } catch (_) {}
+      if (!result) result = lastAgentMessage;
+      if (code === 0 && opts.webSearch && !sawWebSearch) {
+        finish(reject, new Error('Codex grounded pass completed without live web search'));
+        return;
+      }
+      if (code === 0 && result) {
+        try {
+          const parsed = JSON.parse(result);
+          // Codex structured output requires an object root. Unwrap it so the
+          // extension keeps receiving the raw array expected from Anthropic.
+          if (!parsed || !Array.isArray(parsed.results)) throw new Error('missing results array');
+          finish(resolve, JSON.stringify(parsed.results));
+        } catch (_) {
+          finish(reject, new Error('Codex returned invalid structured JSON'));
+        }
+        return;
+      }
+      finish(reject, new Error(stderr.trim() || `codex exited with code ${code}`));
+    });
+    const toolPolicy = opts.webSearch
+      ? 'Use only the built-in live web search tool for evidence. Do not use shell, filesystem, patch, MCP, plugins, or subagents.'
+      : 'Do not use web search, shell, filesystem, patch, MCP, plugins, or subagents.';
+    const codexPrompt = [
+      toolPolicy,
+      'The output schema wraps the requested JSON array in an object: return {"results": [...]} and no prose.',
+      text,
+    ].join('\n\n');
+    try { child.stdin.end(codexPrompt, 'utf8'); }
+    catch (e) { killProcessTree(child); finish(reject, e); }
+  });
+}
+
+async function runCodexWithTimeout(text, ms, opts = {}) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (opts.signal) opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, ms);
+  try {
+    return await spawnCodexOneShot(text, controller.signal, opts);
+  } catch (e) {
+    if (timedOut) throw new Error(`request timed out after ${ms}ms`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (opts.signal) opts.signal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -246,52 +486,95 @@ function extractUser(messages) {
 
 // ── HTTP server ────────────────────────────────────────────────────────────────
 let inflight = 0; // requests currently being served (reported by /health)
+const providerStatus = {
+  claude: { ok: null, message: 'not checked' },
+  codex: { ok: null, message: 'not checked' },
+};
+
+function requestOriginAllowed(req) {
+  const origin = req.headers.origin;
+  // Browser calls must originate from an extension page. Requests without an
+  // Origin remain available to local diagnostics such as curl/PowerShell.
+  return !origin || /^chrome-extension:\/\/[a-p]{32}$/i.test(origin);
+}
 
 const server = http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', '*');
+  const origin = req.headers.origin;
+  const clientController = new AbortController();
+  req.on('aborted', () => clientController.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) clientController.abort();
+  });
+  if (!requestOriginAllowed(req)) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: 'origin not allowed' } }));
+    return;
+  }
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-  // Chrome Private Network Access: a fetch from the extension (a more-public
-  // context) to a private address like 127.0.0.1 is preflighted with
-  // `Access-Control-Request-Private-Network: true` and BLOCKED unless the
-  // response grants it. Without this the extension's fetch fails with an opaque
-  // "Failed to fetch" even though the bridge is up and listening — surfacing as
-  // "Local bridge unreachable". Echo the grant on every response (preflight+real).
+  // Required for extension → loopback Private Network Access preflights.
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
 
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-  if (req.method === 'GET' && req.url.startsWith('/health')) {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, mode: 'one-shot', inflight }));
+  const pathname = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`).pathname;
+  if (req.method === 'GET' && pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({
+      ok: true, mode: 'one-shot', inflight, max_inflight: MAX_INFLIGHT,
+      providers: {
+        claude: { bin: CLAUDE_BIN, ...providerStatus.claude },
+        codex: {
+          bin: CODEX_BIN, model: CODEX_MODEL,
+          reasoning_effort: CODEX_REASONING_EFFORT, ...providerStatus.codex,
+        },
+      },
+    }));
     return;
   }
 
-  if (req.method !== 'POST') { res.writeHead(404); res.end('not found'); return; }
-
+  if (req.method !== 'POST' || pathname !== '/v1/messages') {
+    res.writeHead(404); res.end('not found'); return;
+  }
   let body = '';
   let tooLarge = false;
   req.on('data', (c) => {
     body += c;
     if (body.length > 5e6 && !tooLarge) {
       tooLarge = true;
-      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: { message: 'request body too large' } }));
       req.destroy();
     }
   });
   req.on('end', async () => {
     if (tooLarge) return; // already responded
+    if (inflight >= MAX_INFLIGHT) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { message: 'bridge concurrency limit reached; retry shortly' } }));
+      return;
+    }
+    inflight++; // reserve the slot synchronously before the first await
     const t0 = Date.now();
-    inflight++;
     try {
       const payload = JSON.parse(body || '{}');
-      const model = mapModel(payload.model);
-      const system = payload.system || '';
+      const provider = payload.provider || 'codex';
+      if (provider !== 'codex' && provider !== 'claude') throw new Error('unsupported provider');
+      const model = provider === 'codex' ? CODEX_MODEL : mapModel(payload.model);
+      const system = typeof payload.system === 'string' ? payload.system : '';
       const user = extractUser(payload.messages);
-      // System prompt is folded into the user turn because `claude -p` takes a
-      // single prompt argument (no separate system channel).
-      const text = (system ? system + '\n\n---\n\n' : '') + user;
+      if (!user.trim()) throw new Error('messages must contain a non-empty user prompt');
+      // Both one-shot CLIs receive a single instruction stream. Strong output
+      // schemas and disabled local Codex tools reduce prompt-injection impact.
+      const text = (system ? `${system}
+
+--- USER INPUT ---
+
+` : '') + user;
 
       // Enable native web search when asked — either an explicit `web_search`
       // flag or an Anthropic-style `tools` array carrying a web_search tool.
@@ -299,13 +582,18 @@ const server = http.createServer((req, res) => {
         (Array.isArray(payload.tools) &&
           payload.tools.some((tl) => /web[_-]?search/i.test((tl && (tl.type || tl.name)) || '')));
 
-      const result = await runWithTimeout(model, text, REQ_TIMEOUT, { webSearch });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const runOptions = { webSearch, signal: clientController.signal };
+      const result = provider === 'codex'
+        ? await runCodexWithTimeout(text, REQ_TIMEOUT, runOptions)
+        : await runWithTimeout(model, text, REQ_TIMEOUT, runOptions);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: result }] }));
-      log(`${model}${webSearch ? ' +web' : ''}  ${Date.now() - t0}ms  ${result.length}c`);
+      log(`${provider}/${model}${webSearch ? ' +web' : ''}  ${Date.now() - t0}ms  ${result.length}c`);
     } catch (e) {
-      res.writeHead(200, { 'Content-Type': 'application/json' }); // extension expects 200 + {error}
-      res.end(JSON.stringify({ error: { message: String((e && e.message) || e) } }));
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: { message: String((e && e.message) || e) } }));
+      }
       log(`ERROR  ${Date.now() - t0}ms  ${(e && e.message) || e}`);
     } finally {
       inflight--;
@@ -324,51 +612,124 @@ function looksLikeAuthError(m) {
     .test(String(m || ''));
 }
 
-// One tiny real round-trip to confirm auth actually works.
-async function bootstrap() {
-  log('Verifying Claude authentication…');
-  try {
-    const reply = await runWithTimeout('haiku', 'Reply with exactly: OK', VERIFY_TIMEOUT);
-    log(`✓ Auth OK — Claude replied "${reply.trim().slice(0, 20)}". Ready.`);
-  } catch (e) {
-    const m = (e && e.message) || String(e);
-    if (looksLikeAuthError(m)) {
-      log('✗ Claude auth FAILED — `claude` is not logged in on this machine.');
-      log('   Log in once in a terminal:  claude   (or `claude login`), then restart the bridge.');
-    } else if (/timed out/i.test(m)) {
-      log(`⚠ Warm-up self-check timed out after ${VERIFY_TIMEOUT}ms (auth looks fine).`);
-      log('   The bridge is UP and serving; real requests use REQ_TIMEOUT. Cold start is just slow —');
-      log('   raise VERIFY_TIMEOUT if this keeps happening, or run `claude` once to warm the CLI cache.');
-    } else {
-      log('✗ Claude check FAILED (not an auth error): ' + m);
-      log('   Auth looks fine — this is likely a network or CLI issue.');
+function verifyCodexLogin() {
+  return new Promise((resolve) => {
+    let child;
+    let output = '';
+    try {
+      child = spawn(CODEX_BIN, ['login', 'status'], {
+        cwd: CODEX_WORKDIR, stdio: ['ignore', 'pipe', 'pipe'], shell: false,
+        env: minimalCodexEnv(), windowsHide: true,
+      });
+      CHILDREN.add(child);
+    } catch (e) {
+      providerStatus.codex = { ok: false, message: (e && e.message) || String(e) };
+      resolve(false);
+      return;
     }
-  }
-}
-
-const [CMD] = process.argv.slice(2);
-
-if (CMD === 'check' || CMD === 'verify') {
-  runWithTimeout('haiku', 'Reply with exactly: OK', VERIFY_TIMEOUT)
-    .then((r) => { console.log('✓ Auth OK — Claude replied:', r.trim()); process.exit(0); })
-    .catch((e) => {
-      console.error('✗ Auth FAILED:', (e && e.message) || e);
-      console.error('  Make sure `claude` is logged in:  claude   (or `claude login`).');
-      process.exit(1);
+    const timer = setTimeout(() => killProcessTree(child), 15000);
+    child.stdout.on('data', c => { output += c.toString('utf8'); });
+    child.stderr.on('data', c => { output += c.toString('utf8'); });
+    child.on('error', (e) => {
+      clearTimeout(timer); CHILDREN.delete(child);
+      providerStatus.codex = { ok: false, message: e.message };
+      resolve(false);
     });
-} else {
-  server.listen(PORT, HOST, () => {
-    log(`InTruth bridge listening on http://${HOST}:${PORT}`);
-    log(`claude bin: ${CLAUDE_BIN}   mode: one-shot -p (parallel)   cwd: ${WORKDIR}`);
-    bootstrap(); // verify auth works
+    child.on('exit', (code) => {
+      clearTimeout(timer); CHILDREN.delete(child);
+      const message = output.trim().slice(-300) || `codex exited with code ${code}`;
+      const ok = code === 0 && /logged in using chatgpt/i.test(output);
+      providerStatus.codex = { ok, message };
+      log(ok
+        ? `✓ Codex auth OK — ChatGPT subscription ready (${CODEX_MODEL}, reasoning ${CODEX_REASONING_EFFORT}).`
+        : `✗ Codex auth check failed: ${message}`);
+      resolve(ok);
+    });
   });
 }
 
-function shutdown(signal) {
+function verifyClaudeLogin() {
+  return new Promise((resolve) => {
+    let child;
+    let output = '';
+    try {
+      child = spawn(CLAUDE_BIN, ['auth', 'status', '--json'], {
+        cwd: WORKDIR, stdio: ['ignore', 'pipe', 'pipe'], shell: NEEDS_SHELL,
+        env: process.env, windowsHide: true,
+      });
+      CHILDREN.add(child);
+    } catch (e) {
+      providerStatus.claude = { ok: false, message: (e && e.message) || String(e) };
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => killProcessTree(child), 15000);
+    child.stdout.on('data', c => { output += c.toString('utf8'); });
+    child.stderr.on('data', c => { output += c.toString('utf8'); });
+    child.on('error', (e) => {
+      clearTimeout(timer); CHILDREN.delete(child);
+      providerStatus.claude = { ok: false, message: e.message };
+      resolve(false);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer); CHILDREN.delete(child);
+      let loggedIn = false;
+      try { loggedIn = JSON.parse(output).loggedIn === true; } catch (_) {}
+      const ok = code === 0 && loggedIn;
+      providerStatus.claude = { ok, message: ok ? 'authenticated' : 'not logged in' };
+      log(ok ? '✓ Claude auth OK.' : '✗ Claude auth check failed — run `claude auth login`.');
+      resolve(ok);
+    });
+  });
+}
+
+// Codex is the default local provider. Do not launch/check Claude unless the
+// user explicitly requests `check claude`.
+async function bootstrap() {
+  await verifyCodexLogin();
+}
+
+
+const [CMD, CHECK_PROVIDER = 'codex'] = process.argv.slice(2);
+
+if (CMD === 'check' || CMD === 'verify') {
+  const checks = CHECK_PROVIDER === 'claude' ? [verifyClaudeLogin()] : [verifyCodexLogin()];
+  Promise.all(checks)
+    .then(results => { cleanupTempFiles(); process.exit(results.every(Boolean) ? 0 : 1); })
+    .catch(e => { console.error((e && e.message) || e); cleanupTempFiles(); process.exit(1); });
+} else {
+  server.listen(PORT, HOST, () => {
+    log(`InTruth bridge listening on http://${HOST}:${PORT}`);
+    log(`codex bin: ${CODEX_BIN}   model: ${CODEX_MODEL}   reasoning: ${CODEX_REASONING_EFFORT}`);
+    log(`mode: one-shot   max concurrent: ${MAX_INFLIGHT}`);
+    bootstrap(); // verify both local subscriptions
+  });
+}
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) { process.exit(1); return; }
+  shuttingDown = true;
   log(`shutting down… (${signal})`);
-  cleanupTempFiles();          // remove temp files before we go
+  try { server.close(); } catch (_) {}
+
+  const children = [...CHILDREN];
+  const exits = children.map(child => new Promise(resolve => {
+    if (child.exitCode !== null) resolve();
+    else {
+      child.once('exit', resolve);
+      child.once('error', resolve);
+    }
+  }));
+  for (const child of children) killProcessTree(child);
+  await Promise.race([
+    Promise.allSettled(exits),
+    new Promise(resolve => setTimeout(resolve, 4000)),
+  ]);
+
+  cleanupTempFiles();
   process.exit(0);
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  try { process.on(sig, () => shutdown(sig)); } catch (_) {}
+  try { process.on(sig, () => { shutdown(sig).catch(() => process.exit(1)); }); } catch (_) {}
 }
